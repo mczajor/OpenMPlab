@@ -4,22 +4,22 @@
 #include <omp.h>
 
 #define ARRAY_SIZE          207360000
-#define BUCKET_COUNT        248832  
-#define MAX_VAL             500000     
-#define BUCKET_SIZE         (ARRAY_SIZE / BUCKET_COUNT)     
+#define BUCKET_COUNT        248832
+#define MAX_VAL             500000
+#define BUCKET_SIZE         ((ARRAY_SIZE / BUCKET_COUNT) * 2 + 16)
 
 
 // kubełek
-typedef struct { 
-    int *array; 
-    int size, capacity; 
+typedef struct {
+    int *array;
+    int size, capacity;
 } Bucket;
 
 Bucket create_bucket(int capacity) {
     Bucket b;
-    b.array = malloc(capacity * sizeof(int)); 
-    b.size = 0; 
-    b.capacity = capacity; 
+    b.array = malloc(capacity * sizeof(int));
+    b.size = 0;
+    b.capacity = capacity;
     return b;
 }
 
@@ -27,10 +27,16 @@ void bucket_push(Bucket *b, int v) {
     b->array[b->size++] = v;
 }
 
-void bucket_free(Bucket *b) { 
-    free(b->array); 
-    b->array = NULL; 
-    b->size = b->capacity = 0; 
+void bucket_push_with_bucket(Bucket *b_receive, Bucket *b_give) {
+    for (int i = 0; i < b_give->size; i++) {
+        bucket_push(b_receive, b_give->array[i]);
+    }
+}
+
+void bucket_free(Bucket *b) {
+    free(b->array);
+    b->array = NULL;
+    b->size = b->capacity = 0;
 }
 
 // pomocnicze
@@ -38,8 +44,8 @@ int cmp_int(const void *a, const void *b) { return *(int*)a - *(int*)b; }
 
 
 // funkcja sprawdza do ktorego kubełka powinna trafić liczba
-int which_bucket(int a) {
-    int bucket_number = (long long)a * BUCKET_COUNT / MAX_VAL;
+int which_bucket(int v) {
+    int bucket_number = (long long)v * BUCKET_COUNT / MAX_VAL;
     return bucket_number >= BUCKET_COUNT ? BUCKET_COUNT - 1 : bucket_number;
 }
 
@@ -65,7 +71,7 @@ FILE* get_file(char* name){
     if (size == -1L){
         return NULL;
     } else if(size == 0L){
-        fprintf(fptr,"threads,fill[s],scatter[s],sort[s],gather[s],total[s],sorted\n");
+        fprintf(fptr,"threads,fill[s],scatter[s],merge[s],sort[s],gather[s],total[s],sorted\n");
     }
     return fptr;
 }
@@ -73,6 +79,7 @@ FILE* get_file(char* name){
 // ── SORTOWANIE ──────────────────────────────────────────────────────────
 typedef struct {
     double scatter_s;
+    double merge_s;
     double sort_s;
     double gather_s;
     double total_s;
@@ -81,74 +88,100 @@ typedef struct {
 
 SortResult bucket_sort(int *arr, int *out, int num_threads) {
     const int BUCKETS_PER_THREAD = BUCKET_COUNT / num_threads;
+    const int chunk = ARRAY_SIZE / num_threads;
 
-    Bucket buckets[BUCKET_COUNT];
-    omp_lock_t locks[BUCKET_COUNT];
-    for (int bkt = 0; bkt < BUCKET_COUNT; bkt++) {
-        buckets[bkt] = create_bucket(ARRAY_SIZE / BUCKET_COUNT * 2 + 16);
-        omp_init_lock(&locks[bkt]);
+    // Alokacja mini_buckets na stercie
+    Bucket **mini_buckets = malloc(num_threads * sizeof(Bucket*));
+    for (int t = 0; t < num_threads; t++) {
+        mini_buckets[t] = malloc(BUCKET_COUNT * sizeof(Bucket));
+        for (int i = 0; i < BUCKET_COUNT; i++) {
+            mini_buckets[t][i] = create_bucket(BUCKET_SIZE / num_threads + 16);
+        }
+    }
+
+    // Alokacja kubełków globalnych
+    Bucket *buckets = malloc(BUCKET_COUNT * sizeof(Bucket));
+    for (int i = 0; i < BUCKET_COUNT; i++) {
+        buckets[i] = create_bucket(BUCKET_SIZE);
     }
 
     double start_time = omp_get_wtime();
-    double scatter_time, sort_time, gather_time;
-    int chunk = ARRAY_SIZE / num_threads;
+    double scatter_time, merge_time, sort_time, gather_time;
 
-    //czytanie wypelnionej tablicy
-    #pragma omp parallel
+    // SCATTER
+    #pragma omp parallel num_threads(num_threads)
     {
-        int thread_id = omp_get_thread_num();
-        int start_index = thread_id * chunk;
-        int end_index = (thread_id == num_threads-1) ? ARRAY_SIZE : start_index + chunk;
+        int tid = omp_get_thread_num();
+        int start_index = tid * chunk;
+        int end_index = (tid == num_threads - 1) ? ARRAY_SIZE : start_index + chunk;
         for (int i = start_index; i < end_index; i++) {
-            //przypisanie liczb do odpowiednich kubełków
             int b = which_bucket(arr[i]);
-            omp_set_lock(&locks[b]);
-            bucket_push(&buckets[b], arr[i]);
-            omp_unset_lock(&locks[b]);
+            bucket_push(&mini_buckets[tid][b], arr[i]);
         }
     }
+
     scatter_time = omp_get_wtime();
 
-    //sortowanie
-    #pragma omp parallel
+    // ŁĄCZENIE
+    #pragma omp parallel num_threads(num_threads)
     {
-        int thread_id = omp_get_thread_num();
-        int start_bucket = thread_id * BUCKETS_PER_THREAD;
-        for (int lb = 0; lb < BUCKETS_PER_THREAD; lb++)
-            qsort(buckets[start_bucket+lb].array, buckets[start_bucket+lb].size, sizeof(int), cmp_int);
+        int tid = omp_get_thread_num();
+        int start_b = tid * BUCKETS_PER_THREAD;
+        int end_b   = start_b + BUCKETS_PER_THREAD;
+        for (int i = start_b; i < end_b; i++) {
+            for (int t = 0; t < num_threads; t++) {
+                bucket_push_with_bucket(&buckets[i], &mini_buckets[t][i]);
+            }
+        }
+    }
+
+    merge_time = omp_get_wtime();
+
+    // SORT
+    #pragma omp parallel num_threads(num_threads)
+    {
+        int tid = omp_get_thread_num();
+        int start_b = tid * BUCKETS_PER_THREAD;
+        for (int lb = 0; lb < BUCKETS_PER_THREAD; lb++) {
+            Bucket *b = &buckets[start_b + lb];
+            qsort(b->array, b->size, sizeof(int), cmp_int);
+        }
     }
     sort_time = omp_get_wtime();
 
-    // składanie kubełków do kupy
-    int offset[BUCKET_COUNT]; 
+    // GATHER – obliczenie offsetów sekwencyjnie
+    int *offset = malloc(BUCKET_COUNT * sizeof(int));
     offset[0] = 0;
-    // każdy kubełek ma przypisane miejsce w pamięci(offset) plus rozmiar który ma zapisać
-    // w ten sposób unikamy konfliktów przy łączeniu kubełków
-    for (int b = 1; b < BUCKET_COUNT; b++) offset[b] = offset[b-1] + buckets[b-1].size;
-    #pragma omp parallel
+    for (int b = 1; b < BUCKET_COUNT; b++)
+        offset[b] = offset[b-1] + buckets[b-1].size;
+
+    #pragma omp parallel num_threads(num_threads)
     {
-        //kazdy wątek jest odpowiedzialny za kubełki o numerach z zakresu [thread_num * BUCKETS_PER_THREAD, (thread_num+1) * BUCKETS_PER_THREAD)
-        //w ten sposób żaden kubełek nie zostanie odczytany więcej niż raz
-        int thread_id = omp_get_thread_num();
-        int start_bucket = thread_id * BUCKETS_PER_THREAD;
+        int tid = omp_get_thread_num();
+        int start_b = tid * BUCKETS_PER_THREAD;
         for (int lb = 0; lb < BUCKETS_PER_THREAD; lb++) {
-            int bucket = start_bucket + lb;
-            memcpy(out + offset[bucket], buckets[bucket].array, buckets[bucket].size * sizeof(int));
+            int b = start_b + lb;
+            memcpy(out + offset[b], buckets[b].array, buckets[b].size * sizeof(int));
         }
     }
     gather_time = omp_get_wtime();
-    double end_time = omp_get_wtime();
 
-    for (int b = 0; b < BUCKET_COUNT; b++) { 
-        bucket_free(&buckets[b]); 
-        omp_destroy_lock(&locks[b]); 
+    // Zwolnienie pamięci
+    for (int t = 0; t < num_threads; t++) {
+        for (int i = 0; i < BUCKET_COUNT; i++) bucket_free(&mini_buckets[t][i]);
+        free(mini_buckets[t]);
     }
+    free(mini_buckets);
+    for (int i = 0; i < BUCKET_COUNT; i++) bucket_free(&buckets[i]);
+    free(buckets);
+    free(offset);
 
     SortResult res;
     res.scatter_s = scatter_time - start_time;
-    res.sort_s    = sort_time - scatter_time;
-    res.gather_s  = gather_time - sort_time;
-    res.total_s   = end_time - start_time;
+    res.merge_s   = merge_time   - scatter_time;
+    res.sort_s    = sort_time    - merge_time;
+    res.gather_s  = gather_time  - sort_time;
+    res.total_s   = gather_time  - start_time;
     res.sorted    = check_sorted(out, ARRAY_SIZE);
     return res;
 }
@@ -177,7 +210,7 @@ int main(int argc, char* argv[]) {
         fputs("Declared 0 threads, aborting program\n", stderr); return 1;
     }
 
-    FILE* file = get_file("sorting.csv");
+    FILE* file = get_file("sorting_3.csv");
     if (!file){
         fputs("Failed to find and/or create a file, aborting program\n", stderr); return 1;
     }
@@ -191,14 +224,14 @@ int main(int argc, char* argv[]) {
     printf("ARRAY_SIZE=%d  BUCKET_COUNT=%d  THREAD_COUNT=%d  BUCKETS_PER_THREAD=%d  MAX_VAL=%d  BUCKET_SIZE=%d\n\n",
            ARRAY_SIZE, BUCKET_COUNT, num_threads, BUCKET_COUNT / num_threads, MAX_VAL, BUCKET_SIZE);
 
-           
+
     double fill_time = fill(arr);
 
     SortResult res = bucket_sort(arr, out, num_threads);
 
-    fprintf(file, "%d,%.4f,%.4f,%.4f,%.4f,%.4f,%s\n",
-         num_threads, fill_time, res.scatter_s, res.sort_s, res.gather_s, res.total_s, res.sorted ? "YES" : "NO");
- 
+    fprintf(file, "%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%s\n",
+         num_threads, fill_time, res.scatter_s, res.merge_s, res.sort_s, res.gather_s, res.total_s, res.sorted ? "YES" : "NO");
+
     free(arr); free(out);
     return 0;
 }
